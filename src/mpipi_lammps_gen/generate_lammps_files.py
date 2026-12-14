@@ -2,7 +2,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
-
+from typing_extensions import Self
 import numpy as np
 
 from mpipi_lammps_gen.globular_domains import GlobularDomain
@@ -136,10 +136,14 @@ class ProteinData:
         if self.atom_types is not None and self.atom_xyz is not None:
             if isinstance(method, str):
                 # TODO(MS): e suppress pyright here. Fix it maybe.
-                method = len(self.atom_types) * [method]  # pyright: ignore[reportAssignmentType]
+                method = len(self.atom_types) * [
+                    method
+                ]  # pyright: ignore[reportAssignmentType]
 
             self.residue_positions = [
-                self.compute_residue_position(types, xyz_list, meth)  # pyright: ignore[reportArgumentType]
+                self.compute_residue_position(
+                    types, xyz_list, meth
+                )  # pyright: ignore[reportArgumentType]
                 for types, xyz_list, meth in zip(
                     self.atom_types, self.atom_xyz, method, strict=True
                 )
