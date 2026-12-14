@@ -1,8 +1,8 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
-from typing_extensions import Self
+
 import numpy as np
 
 from mpipi_lammps_gen.globular_domains import GlobularDomain
@@ -34,6 +34,53 @@ AminoID = {
 
 type_to_name = {v[0]: k for k, v in AminoID.items()}
 type_to_name.update({v[0] + len(AminoID): k + "_GLOB" for k, v in AminoID.items()})
+
+
+# The keys are three-letter residue names.  ``glob_type`` is optional and is
+# otherwise assigned using the same offset as the historical implementation.
+AtomTypeProperties = Mapping[str, float | int | str]
+
+
+def _default_atom_type_map() -> dict[str, dict[str, float | int | str]]:
+    return {
+        residue: {
+            "type": values[0],
+            "sigma": values[1],
+            "mass": values[2],
+            "charge": 0.0,
+        }
+        for residue, values in AminoID.items()
+    }
+
+
+def _normalise_atom_type_map(
+    atom_type_map: Mapping[str, AtomTypeProperties] | None,
+) -> dict[str, dict[str, float | int | str]]:
+    result = _default_atom_type_map()
+    if atom_type_map is not None:
+        result = {
+            __one_to_three__.get(residue, residue): dict(properties)
+            for residue, properties in atom_type_map.items()
+        }
+
+    required = {"type", "mass"}
+    missing = {
+        residue: sorted(required - properties.keys())
+        for residue, properties in result.items()
+        if required - properties.keys()
+    }
+    if missing:
+        msg = f"Atom type definitions are missing required fields: {missing}"
+        raise ValueError(msg)
+    return result
+
+
+def _append_type_name(names: dict[int, str], type_id: int, name: str) -> None:
+    existing = names.get(type_id)
+    if existing is None:
+        names[type_id] = name
+    elif name not in existing.split(", "):
+        names[type_id] = f"{existing}, {name}"
 
 
 __three_to_one__ = {
@@ -456,18 +503,39 @@ class LammpsData:
     z_lims: list[float | None]
 
     n_atom_types: int | None = None
+    atom_type_names: dict[int, str] | None = None
 
 
-def initialize_lammps_data() -> LammpsData:
+def initialize_lammps_data(
+    atom_type_map: Mapping[str, AtomTypeProperties] | None = None,
+) -> LammpsData:
+    atom_type_map = _normalise_atom_type_map(atom_type_map)
+    atom_type_names = {}
+    masses_by_type = {}
+    for residue, properties in atom_type_map.items():
+        atom_type = int(properties["type"])
+        glob_type = int(properties.get("glob_type", atom_type + len(atom_type_map)))
+        name = str(properties.get("name", residue))
+        mass_value = float(properties["mass"])
+        for type_id in (atom_type, glob_type):
+            previous_mass = masses_by_type.setdefault(type_id, mass_value)
+            if previous_mass != mass_value:
+                msg = f"Atom type {type_id} has conflicting masses"
+                raise ValueError(msg)
+        _append_type_name(atom_type_names, atom_type, name)
+        _append_type_name(atom_type_names, glob_type, f"{name}_GLOB")
     # mass info
     mass_section = []
 
+    ordered_type_ids = [
+        int(properties["type"]) for properties in atom_type_map.values()
+    ] + [
+        int(properties.get("glob_type", int(properties["type"]) + len(atom_type_map)))
+        for properties in atom_type_map.values()
+    ]
     mass_section.extend(
-        LammpsData.MassRow(atom_type=v[0], mass_value=v[2]) for v in AminoID.values()
-    )
-    mass_section.extend(
-        LammpsData.MassRow(atom_type=v[0] + len(AminoID), mass_value=v[2])
-        for v in AminoID.values()
+        LammpsData.MassRow(atom_type=type_id, mass_value=masses_by_type[type_id])
+        for type_id in dict.fromkeys(ordered_type_ids)
     )
 
     return LammpsData(
@@ -479,6 +547,11 @@ def initialize_lammps_data() -> LammpsData:
         y_lims=[None, None],
         z_lims=[None, None],
         n_molecules=0,
+        n_atom_types=max(
+            int(properties.get("glob_type", int(properties["type"]) + len(atom_type_map)))
+            for properties in atom_type_map.values()
+        ),
+        atom_type_names=atom_type_names,
     )
 
 
@@ -496,7 +569,9 @@ def add_proteins_to_lammps_data(  # noqa: PLR0912, PLR0915
     offset_y: float = 0.0,
     offset_z: float = 0.0,
     bond_cutoff: float | None = 10.0,
+    atom_type_map: Mapping[str, AtomTypeProperties] | None = None,
 ):
+    atom_type_map = _normalise_atom_type_map(atom_type_map)
     if prot_data.sequence_three_letter is None:
         prot_data.sequence_three_letter = [
             __one_to_three__[r] for r in prot_data.sequence_one_letter
@@ -584,10 +659,12 @@ def add_proteins_to_lammps_data(  # noqa: PLR0912, PLR0915
 
             is_rigid = check_if_idx_is_rigid(idx_residue)
 
-            atom_type = AminoID[res_info.three_letter][0]
+            properties = atom_type_map[res_info.three_letter]
+            atom_type = int(properties["type"])
+            charge = float(properties.get("charge", 0.0))
 
             if is_rigid:
-                atom_type += len(AminoID)
+                atom_type = int(properties.get("glob_type", atom_type + len(atom_type_map)))
 
             # atom_id has to be unique for every atom
             atom_id = (idx_residue + 1) + n_residues * idx_protein
@@ -599,7 +676,7 @@ def add_proteins_to_lammps_data(  # noqa: PLR0912, PLR0915
                     # remember to increment indices...
                     molecule_tag=idx_protein + 1 + molecule_id_offset,
                     atom_type=atom_type,
-                    q=0.0,
+                    q=charge,
                     x=protein_positions[idx_protein][idx_residue][0] + offset_x,
                     y=protein_positions[idx_protein][idx_residue][1] + offset_y,
                     z=protein_positions[idx_protein][idx_residue][2] + offset_z,
@@ -685,8 +762,9 @@ def generate_lammps_data(
     offset_x: float = 0.0,
     offset_y: float = 0.0,
     offset_z: float = 0.0,
+    atom_type_map: Mapping[str, AtomTypeProperties] | None = None,
 ) -> LammpsData:
-    lammps_data = initialize_lammps_data()
+    lammps_data = initialize_lammps_data(atom_type_map=atom_type_map)
 
     add_proteins_to_lammps_data(
         lammps_data=lammps_data,
@@ -701,6 +779,7 @@ def generate_lammps_data(
         offset_x=offset_x,
         offset_y=offset_y,
         offset_z=offset_z,
+        atom_type_map=atom_type_map,
     )
 
     return lammps_data
@@ -709,8 +788,8 @@ def generate_lammps_data(
 def write_lammps_data_file(lammps_data: LammpsData) -> str:
     res = "Lammps data file\n\n"
 
-    if lammps_data.n_atom_types is None:  # noqa: SIM108
-        n_atom_types = 40  # max(int(a.atom_type) for a in lammps_data.atoms)
+    if lammps_data.n_atom_types is None:
+        n_atom_types = max(int(a.atom_type) for a in lammps_data.atoms)
     else:
         n_atom_types = lammps_data.n_atom_types
 
@@ -733,7 +812,7 @@ def write_lammps_data_file(lammps_data: LammpsData) -> str:
     if len(lammps_data.masses) > 0:
         res += "Masses\n\n"
         for row in lammps_data.masses:
-            name = type_to_name.get(row.atom_type)
+            name = (lammps_data.atom_type_names or type_to_name).get(row.atom_type)
             res += f"{row.atom_type:.0f} {row.mass_value} # {name}\n"
 
     if len(lammps_data.atoms) > 0:
@@ -742,7 +821,7 @@ def write_lammps_data_file(lammps_data: LammpsData) -> str:
         res += "\n"
 
         for row in lammps_data.atoms:
-            name = type_to_name.get(row.atom_type)
+            name = (lammps_data.atom_type_names or type_to_name).get(row.atom_type)
             res += f"{row.atom_id:.0f} {row.molecule_tag:.0f} {row.atom_type:.0f} {row.q} {row.x} {row.y} {row.z} # {name}\n"
 
     if len(lammps_data.bonds) > 0:
